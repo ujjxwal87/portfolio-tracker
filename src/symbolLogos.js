@@ -43,6 +43,7 @@ export const SYMBOL_LOGOS = {
   "CHAMBLFERT": "/logos/CHAMBLFERT.webp",
   "CMRGREEN": "/logos/CMRGREEN.png",
   "COALINDIA": "/logos/COALINDIA.webp",
+  "COFORGE": "/logos/COFORGE.png",
   "CPPLUS": "/logos/CPPLUS.png",
   "CUMMINSIND": "/logos/CUMMINSIND.webp",
   "CUPID": "/logos/CUPID.png",

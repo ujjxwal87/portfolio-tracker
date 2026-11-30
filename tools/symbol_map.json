@@ -728,5 +728,11 @@
   "symbol": "IOLCP",
   "yahoo_name": "IOL CHEM AND PHARMA LTD",
   "price": null
+ },
+ "COFORGE LIMITED": {
+  "isin": "INE591G01025",
+  "symbol": "COFORGE",
+  "yahoo_name": "COFORGE LIMITED",
+  "price": null
  }
 }
