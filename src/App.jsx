@@ -567,14 +567,71 @@ function rowKindIndex(portfolio) {
   return idx;
 }
 
+// ── Charges ────────────────────────────────────────────────────────────────────
+// Every P&L in the app is NET of charges. A trade row's charges come from the broker statement
+// (trades.charges, filled by tools/dhan_charges.py) when known; otherwise they are estimated
+// here. An open lot's running P&L is "what if sold at CMP now": buy charges actually paid plus
+// the estimated sell charges a sale at today's price would cost.
+//
+// Statutory delivery-equity rates (same at every broker): STT 0.1% each side (ETFs differ, see
+// sttRate), NSE exchange fee 0.00297%, SEBI ₹10/crore, stamp duty 0.015% on buys, GST 18% on
+// brokerage + exchange + SEBI + DP. Brokerage and the DP fee (₹ per scrip per sell day, before
+// GST) are per broker. Dhan's were checked against Sohil's ledger (DP ₹14.75 incl. GST); the
+// others are the brokers' published rates and have NOT been checked against a statement.
+const GST_RATE = 0.18;
+const BROKER_RATES = {
+  Dhan:        { brokerage: () => 0, dp: 12.5 },
+  Zerodha:     { brokerage: () => 0, dp: 13 },
+  Groww:       { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 13.5 },
+  "Angel One": { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 20 },
+  Upstox:      { brokerage: v => Math.min(20, v * 0.025), dp: 18.5 },
+  "Kotak Neo": { brokerage: () => 0, dp: 20 },
+  INDmoney:    { brokerage: v => Math.min(20, v * 0.0005), dp: 20 },
+};
+const DEFAULT_RATES = { brokerage: () => 0, dp: 13.5 };
+const COMMODITY_ETFS = new Set(["GOLDBEES", "SILVERBEES", "GROWWGOLD", "GROWWSLVR"]);
+const isEtf = sym => COMMODITY_ETFS.has(sym) || /(BEES|ETF)$/.test(sym);
+// Gold/silver ETFs pay no STT; equity ETFs 0.001% on the sell only; shares 0.1% both sides.
+const sttRate = (sym, side) => COMMODITY_ETFS.has(sym) ? 0 : isEtf(sym) ? (side === "SELL" ? 0.00001 : 0) : 0.001;
+
+function estimateOrderCharges(broker, sym, side, qty, price, withDp = side === "SELL") {
+  const v = qty * price;
+  if (!(v > 0)) return 0;
+  const r = BROKER_RATES[broker] || DEFAULT_RATES;
+  const brokerage = r.brokerage(v), exch = v * 0.0000297, sebi = v * 0.000001;
+  const dp = withDp ? r.dp : 0;
+  return v * sttRate(sym, side) + (side === "BUY" ? v * 0.00015 : 0)
+       + (brokerage + exch + sebi + dp) * (1 + GST_RATE);
+}
+const dpWithGst = broker => (BROKER_RATES[broker] || DEFAULT_RATES).dp * (1 + GST_RATE);
+
+// Most rows carry their broker; older hand-entered ones don't, so they take the client's usual one.
+function clientBrokers(trades) {
+  const counts = {};
+  trades.forEach(t => { if (!t.broker) return;
+    const c = counts[t.client_name] || (counts[t.client_name] = {}); c[t.broker] = (c[t.broker] || 0) + 1; });
+  return Object.fromEntries(Object.entries(counts).map(([k, c]) => [k, Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]]));
+}
+// ₹ charges for a whole trade row: the statement figure if known, else the estimate. An
+// intraday-tagged sell never leaves the demat, so it draws no DP fee.
+function rowCharges(t, broker) {
+  if (t.charges != null && t.charges !== "") return Number(t.charges);
+  return estimateOrderCharges(broker, t.stock_symbol, t.type, t.quantity, Number(t.price),
+                              t.type === "SELL" && !/intraday/i.test(t.notes || ""));
+}
+
 function resolvePortfolio(trades, cmp) {
+  const brokers = clientBrokers(trades);
   const groups = {};
   trades.forEach(t => {
     const k = `${t.client_name}||${t.stock_symbol}`;
     if (!groups[k]) groups[k] = { client: t.client_name, stock: t.stock_symbol, buys: [], sells: [] };
     const dateStr = typeof t.date === "string" ? t.date.slice(0, 10) : t.date;
-    if (t.type === "BUY") groups[k].buys.push({ ...t, date: dateStr, remainQty: t.quantity });
-    else groups[k].sells.push({ ...t, date: dateStr });
+    const broker = t.broker || brokers[t.client_name] || null;
+    const unitChg = t.quantity > 0 ? rowCharges(t, broker) / t.quantity : 0;
+    const row = { ...t, date: dateStr, broker, unitChg, chargesActual: t.charges != null && t.charges !== "" };
+    if (t.type === "BUY") groups[k].buys.push({ ...row, remainQty: t.quantity });
+    else groups[k].sells.push(row);
   });
   const resolved = [];
   Object.values(groups).forEach(g => {
@@ -604,11 +661,15 @@ function resolvePortfolio(trades, cmp) {
         const matched = Math.min(buy.remainQty, sell.remaining);
         buy.remainQty -= matched;
         sell.remaining -= matched;
-        const pl = (sell.price - buy.price) * matched;
+        const gross = (sell.price - buy.price) * matched;
+        const buyCharges = buy.unitChg * matched, sellCharges = sell.unitChg * matched;
+        const pl = gross - buyCharges - sellCharges;
         realizedPL += pl;
         totalSoldQty += matched;
         matchDetails.push({ buyId: buy.id, sellId: sell.id, kind: "intraday",
-                            buyDate: buy.date, buyPrice: buy.price, sellDate: sell.date, sellPrice: sell.price, qty: matched, pl });
+                            buyDate: buy.date, buyPrice: buy.price, sellDate: sell.date, sellPrice: sell.price, qty: matched, pl,
+                            gross, buyCharges, sellCharges, charges: buyCharges + sellCharges,
+                            buyActual: buy.chargesActual, sellActual: sell.chargesActual });
       }
     };
     const consume = (sell) => {
@@ -618,11 +679,15 @@ function resolvePortfolio(trades, cmp) {
         const matched = Math.min(buy.remainQty, sell.remaining);
         buy.remainQty -= matched;
         sell.remaining -= matched;
-        const pl = (sell.price - buy.price) * matched;
+        const gross = (sell.price - buy.price) * matched;
+        const buyCharges = buy.unitChg * matched, sellCharges = sell.unitChg * matched;
+        const pl = gross - buyCharges - sellCharges;
         realizedPL += pl;
         totalSoldQty += matched;
         matchDetails.push({ buyId: buy.id, sellId: sell.id, kind: buy.kind || "trade",
-                            buyDate: buy.date, buyPrice: buy.price, sellDate: sell.date, sellPrice: sell.price, qty: matched, pl });
+                            buyDate: buy.date, buyPrice: buy.price, sellDate: sell.date, sellPrice: sell.price, qty: matched, pl,
+                            gross, buyCharges, sellCharges, charges: buyCharges + sellCharges,
+                            buyActual: buy.chargesActual, sellActual: sell.chargesActual });
       }
     };
     sellRemain.forEach(sell => consumeIntradayFirst(sell));
@@ -638,8 +703,23 @@ function resolvePortfolio(trades, cmp) {
     // being wiped out and swing the whole book's P&L on nothing but a dropped price fetch.
     const livePrice = cmp[g.stock];
     const currentVal = netQty * (livePrice || avgBuyPrice);
-    const unrealizedPL = currentVal - investedHolding;
-    resolved.push({ client: g.client, stock: g.stock, status, netQty, totalBuys, totalSells: totalSoldQty, avgBuyPrice, investedHolding, currentVal, unrealizedPL, realizedPL, totalPL: realizedPL + unrealizedPL, cmp: livePrice || 0, matchDetails, holdingLots });
+    // Each open lot is marked "as if sold at CMP now": buy charges paid on the remaining shares,
+    // plus the sell charges that sale would cost. The DP fee is per scrip, so it is shared
+    // across the lots by quantity rather than charged once per lot.
+    const broker = holdingLots[0]?.broker || brokers[g.client] || null;
+    holdingLots.forEach(l => {
+      const px = livePrice || l.price;
+      l.gross = (px - l.price) * l.remainQty;
+      l.buyCharges = l.unitChg * l.remainQty;
+      l.sellCharges = estimateOrderCharges(broker, g.stock, "SELL", l.remainQty, px, false)
+                    + dpWithGst(broker) * (l.remainQty / netQty);
+      l.charges = l.buyCharges + l.sellCharges;
+      l.pl = l.gross - l.charges;
+    });
+    const exitCharges = holdingLots.reduce((s, l) => s + l.sellCharges, 0);
+    const unrealizedPL = holdingLots.reduce((s, l) => s + l.pl, 0);
+    const chargesTotal = matchDetails.reduce((s, m) => s + m.charges, 0) + holdingLots.reduce((s, l) => s + l.charges, 0);
+    resolved.push({ client: g.client, stock: g.stock, status, netQty, totalBuys, totalSells: totalSoldQty, avgBuyPrice, investedHolding, currentVal, exitCharges, chargesTotal, unrealizedPL, realizedPL, totalPL: realizedPL + unrealizedPL, cmp: livePrice || 0, matchDetails, holdingLots });
   });
   return resolved;
 }
@@ -759,12 +839,15 @@ function makePriceAsOf(dailyPrices, cmp) {
 // Remaining holding lots per symbol as of a date (FIFO, intraday-first), using only trades on/before that date
 function holdingsAsOf(trades, dateIso) {
   const isIntraday = (t) => /intraday/i.test(t.notes || "");
+  const brokers = clientBrokers(trades);
   const groups = {};
   trades.forEach(t => {
     const d = String(t.date).slice(0, 10);
     if (d > dateIso) return;
     if (!groups[t.stock_symbol]) groups[t.stock_symbol] = { buys: [], sells: [] };
-    if (t.type === "BUY") groups[t.stock_symbol].buys.push({ price: Number(t.price), date: d, remainQty: t.quantity, notes: t.notes });
+    const broker = t.broker || brokers[t.client_name] || null;
+    if (t.type === "BUY") groups[t.stock_symbol].buys.push({ price: Number(t.price), date: d, remainQty: t.quantity, notes: t.notes,
+      broker, unitChg: t.quantity > 0 ? rowCharges(t, broker) / t.quantity : 0 });
     else groups[t.stock_symbol].sells.push({ date: d, quantity: t.quantity, notes: t.notes });
   });
   const held = {};
@@ -786,7 +869,7 @@ function holdingsAsOf(trades, dateIso) {
     };
     sells.forEach(s => consume(s, true));
     sells.forEach(s => consume(s, false));
-    held[sym] = g.buys.filter(b => b.remainQty > 0).map(b => ({ price: b.price, qty: b.remainQty }));
+    held[sym] = g.buys.filter(b => b.remainQty > 0).map(b => ({ price: b.price, qty: b.remainQty, broker: b.broker, unitChg: b.unitChg }));
   });
   return held;
 }
@@ -797,7 +880,11 @@ function unrealizedAsOf(trades, dateIso, priceAsOf) {
   Object.entries(held).forEach(([sym, lots]) => {
     const px = priceAsOf(sym, dateIso);
     if (px == null) return;
-    lots.forEach(l => { u += (px - l.price) * l.qty; });
+    // Net, same as resolvePortfolio's open lots: buy charges paid + cost of selling at px.
+    const qty = lots.reduce((s, l) => s + l.qty, 0);
+    lots.forEach(l => { u += (px - l.price) * l.qty - l.unitChg * l.qty
+                          - estimateOrderCharges(l.broker, sym, "SELL", l.qty, px, false)
+                          - dpWithGst(l.broker) * (l.qty / qty); });
   });
   return u;
 }
@@ -1289,10 +1376,8 @@ function TradeReviewDrawer({ t, onClose, onSave, onPrev, onNext }) {
   const mistakes = r.mistakes || [];
   const toggleMistake = (m) => save({ mistakes: mistakes.includes(m) ? mistakes.filter(x => x !== m) : [...mistakes, m] });
 
-  const chargeRows = [
-    ["Brokerage", t.charges.brokerage], ["STT", t.charges.stt], ["Exchange txn charges", t.charges.exchangeTxn],
-    ["SEBI fee", t.charges.sebiFee], ["Stamp duty", t.charges.stampDuty], ["GST", t.charges.gst], ["DP charges", t.charges.dpCharges],
-  ];
+  // STT, stamp duty, exchange/SEBI fees, GST, brokerage and DP, per side.
+  const chargeRows = t.charges.rows;
 
   const hasPlan = t.plannedSL != null && t.plannedTarget != null;
   const ladderMin = hasPlan ? Math.min(t.plannedSL, t.sellPrice) : null;
@@ -1608,20 +1693,16 @@ const MISTAKES = ["Entered before confirmation", "Chased the entry", "No stop-lo
                   "Exited too early", "Held past stop-loss", "Oversized position", "Averaged down", "Ignored market trend"];
 const DISCIPLINE_CAPTIONS = { 1: "Broke every rule", 2: "Mostly off-plan", 3: "Mixed", 4: "Minor slips", 5: "Textbook execution" };
 
-// Delivery-equity charges, Indian NSE cash market. Brokerage defaults to 0 — Zerodha/Groww/Dhan
-// all charge ₹0 brokerage on equity delivery, which is every broker actually used in this book.
-const BROKERAGE_PER_ORDER = 0;
-function computeCharges(qty, buyPrice, sellPrice) {
-  const turnover = qty * buyPrice + qty * sellPrice;
-  const brokerage = BROKERAGE_PER_ORDER * 2;
-  const stt = Math.round(turnover * 0.001);
-  const exchangeTxn = turnover * 0.0000297;
-  const sebiFee = turnover * 0.000001;
-  const stampDuty = Math.round(qty * buyPrice * 0.00015);
-  const gst = (brokerage + exchangeTxn + sebiFee) * 0.18;
-  const dpCharges = 15.34;
-  const total = brokerage + stt + exchangeTxn + sebiFee + stampDuty + gst + dpCharges;
-  return { brokerage, stt, exchangeTxn, sebiFee, stampDuty, gst, dpCharges, total };
+// Charge view for one FIFO match or open lot, for the retrospect panel. Buy and sell sides are
+// kept apart because they can come from different places: a statement figure, or (for an open
+// lot's exit) an estimate of selling at today's price.
+function chargeView(m) {
+  const sellLabel = m.open ? "Exit charges if sold at CMP (est.)"
+    : `Sell charges${m.sellActual ? " (statement)" : " (est.)"}`;
+  return {
+    total: m.charges,
+    rows: [[`Buy charges${m.buyActual ? " (statement)" : " (est.)"}`, m.buyCharges], [sellLabel, m.sellCharges]],
+  };
 }
 
 // Mobile twin of HighlightPanel: same four lists, redrawn as stacked cards instead of a grid.
@@ -2606,7 +2687,7 @@ export default function App() {
     const openLots = portfolio.filter(p => p.netQty > 0).flatMap(p =>
       p.holdingLots.filter(l => (l.kind || "trade") === "trade").map(l => ({
         id: l.id, client: p.client, stock: p.stock, qty: l.remainQty, buyPrice: l.price, date: l.date,
-        created_at: l.created_at, stop_loss: l.stop_loss, cmp: p.cmp, pl: (p.cmp - l.price) * l.remainQty,
+        created_at: l.created_at, stop_loss: l.stop_loss, cmp: p.cmp, pl: l.pl,
       })));
     const closed = portfolio.flatMap(p => p.matchDetails.filter(m => m.kind === "trade")
       .map(m => ({ client: p.client, stock: p.stock, ...m })));
@@ -2697,7 +2778,7 @@ export default function App() {
         const entry = ledger.ledger.get(l.id);
         rows.push({
           id: l.id, client: p.client, stock: p.stock, qty: l.remainQty, buyPrice: l.price, date: l.date,
-          cmp: p.cmp, pl: (p.cmp - l.price) * l.remainQty,
+          cmp: p.cmp, pl: l.pl,
           risk: entry?.kind === "open" ? entry.risk : null,
         });
       });
@@ -2731,14 +2812,14 @@ export default function App() {
                                               .reduce((ss, m) => ss + m.pl, 0), 0),
     unrealized: portfolio.filter(p => p.netQty > 0).reduce((s, p) => s + p.holdingLots
       .filter(l => (l.kind || "trade") === "trade")
-      .reduce((ss, l) => ss + (p.cmp - l.price) * l.remainQty, 0), 0),
+      .reduce((ss, l) => ss + l.pl, 0), 0),
   }), [portfolio]);
 
   const investments = useMemo(() => {
     const open = portfolio.filter(p => p.netQty > 0).flatMap(p =>
       p.holdingLots.filter(l => (l.kind || "trade") === "investment").map(l => ({
         client: p.client, stock: p.stock, qty: l.remainQty, buyPrice: l.price, date: l.date,
-        cmp: p.cmp, pl: (p.cmp - l.price) * l.remainQty,
+        cmp: p.cmp, pl: l.pl,
       })));
     const closed = portfolio.flatMap(p => p.matchDetails.filter(m => m.kind === "investment")
       .map(m => ({ client: p.client, stock: p.stock, ...m })));
@@ -2806,10 +2887,13 @@ export default function App() {
     let maxDD = 0, peak = 0, running = 0;
     realizedTrades.sort((a, b) => a.sellDate.localeCompare(b.sellDate)).forEach(m => { running += m.pl; if (running > peak) peak = running; const dd = peak > 0 ? ((peak - running) / peak) * 100 : 0; if (dd > maxDD) maxDD = dd; });
     const currentVal = holdings.reduce((s, h) => s + h.currentVal, 0);
+    // What the holdings would actually turn into if sold now — the benchmark compares this.
+    const exitCharges = holdings.reduce((s, h) => s + (h.exitCharges || 0), 0);
+    const totalCharges = portfolio.reduce((s, p) => s + (p.chargesTotal || 0), 0);
     // Cost of what is still held. Comparable with currentVal; totalInvested is not, because it
     // also carries the cost of lots already sold.
     const openInvested = holdings.reduce((s, h) => s + h.investedHolding, 0);
-    return { totalRealizedPL, totalUnrealizedPL, totalPL, totalInvested, openInvested, totalReturn, winRate, avgWin, avgLoss, riskReward, maxDD, currentVal };
+    return { totalRealizedPL, totalUnrealizedPL, totalPL, totalInvested, openInvested, totalReturn, winRate, avgWin, avgLoss, riskReward, maxDD, currentVal, exitCharges, totalCharges };
   }, [portfolio, holdings, filteredTrades]);
 
   // ── Performance tab: closed-trade retrospect, admin only ──────────────────────
@@ -2845,8 +2929,8 @@ export default function App() {
       const plan = reviews[`${m.buyId}|open`], own = reviews[key];
       const review = (plan || own) ? { ...(plan || {}),
         ...(own ? Object.fromEntries(Object.entries(own).filter(([, v]) => v != null)) : {}) } : null;
-      const charges = computeCharges(m.qty, m.buyPrice, m.sellPrice);
-      const net = m.pl - charges.total;
+      const charges = chargeView(m);
+      const net = m.pl;
       const holdDays = Math.max(0, Math.round((new Date(m.sellDate) - new Date(m.buyDate)) / 86400000));
       const lvl = levelFor(p.client, p.stock);
       const plannedSL = review?.planned_sl ?? lvl?.stop_loss ?? null;
@@ -2857,7 +2941,7 @@ export default function App() {
       out.push({
         key, buyId: m.buyId, sellId: m.sellId, client: p.client, stock: p.stock, qty: m.qty,
         buyPrice: m.buyPrice, sellPrice: m.sellPrice, buyDate: m.buyDate, sellDate: m.sellDate,
-        gross: m.pl, charges, net, holdDays, returnPct: lotPct(m), review,
+        gross: m.gross, charges, net, holdDays, returnPct: lotPct(m), review,
         plannedSL, plannedEntry, plannedTarget, riskPerShare, rMultiple,
         win: isDecisiveWin(m), loss: isDecisiveLoss(m), neutral: isNeutralTrade(m),
       });
@@ -2870,8 +2954,9 @@ export default function App() {
     portfolio.forEach(p => (p.holdingLots || []).forEach(l => {
       if ((l.kind || "trade") !== "trade") return;
       const price = p.cmp || l.price;
-      const m = { qty: l.remainQty, buyPrice: l.price, sellPrice: price, pl: (price - l.price) * l.remainQty };
-      const charges = computeCharges(m.qty, m.buyPrice, m.sellPrice);
+      const m = { qty: l.remainQty, buyPrice: l.price, sellPrice: price, pl: l.pl, open: true,
+                  buyCharges: l.buyCharges, sellCharges: l.sellCharges, charges: l.charges, buyActual: l.chargesActual };
+      const charges = chargeView(m);
       const lvl = levelFor(p.client, p.stock);
       const review = reviews[`${l.id}|open`] || null;
       const plannedSL = review?.planned_sl ?? lvl?.stop_loss ?? null;
@@ -2880,7 +2965,7 @@ export default function App() {
       out.push({
         key: `${l.id}|open`, buyId: l.id, sellId: null, open: true, client: p.client, stock: p.stock, qty: m.qty,
         buyPrice: l.price, sellPrice: price, buyDate: l.date, sellDate: l.date,
-        gross: m.pl, charges, net: m.pl - charges.total,
+        gross: l.gross, charges, net: l.pl,
         holdDays: Math.max(0, Math.round((new Date(today) - new Date(l.date)) / 86400000)),
         returnPct: lotPct(m), review,
         plannedSL, plannedEntry, plannedTarget: review?.planned_target ?? null, riskPerShare,
@@ -3047,7 +3132,7 @@ export default function App() {
     // Benchmark needs one deposit history to price against — neither "All" nor "Own" is a
     // single account, so both fall into the same "pick a client" state as before.
     if (!client) { setBenchmark(null); setBenchmarkState((filterClient === "All" || filterClient === "Own") ? "all" : "idle"); return; }
-    const pv = stats.currentVal + Number(client.cash_balance || 0);
+    const pv = stats.currentVal - stats.exitCharges + Number(client.cash_balance || 0);
     if (!(pv > 0)) { setBenchmark(null); setBenchmarkState("idle"); return; }
     let cancelled = false;
     setBenchmarkState("loading");
@@ -3055,14 +3140,14 @@ export default function App() {
       .then(b => { if (!cancelled) { setBenchmark(b); setBenchmarkState("ok"); } })
       .catch(() => { if (!cancelled) { setBenchmark(null); setBenchmarkState("nodata"); } });
     return () => { cancelled = true; };
-  }, [clients, filterClient, stats.currentVal]);
+  }, [clients, filterClient, stats.currentVal, stats.exitCharges]);
 
   // "Who beat the index?" — every client's XIRR vs the chosen index, one request (admin, All/Family scope).
   const [byClient, setByClient] = useState(null);
   useEffect(() => {
     if (!isAdmin || view !== "benchmark" || !(filterClient === "All" || filterClient === "Own")) { setByClient(null); return; }
     const vals = clients.filter(c => filterClient === "All" || ownNames.has(c.name)).map(c => {
-      const held = portfolioAll.reduce((a, p) => a + (p.client === c.name && p.netQty > 0 ? p.currentVal : 0), 0);
+      const held = portfolioAll.reduce((a, p) => a + (p.client === c.name && p.netQty > 0 ? p.currentVal - p.exitCharges : 0), 0);
       return [c.id, held + Number(c.cash_balance || 0)];
     }).filter(([, v]) => v > 0);
     if (vals.length === 0) { setByClient({ clients: [] }); return; }
@@ -3447,9 +3532,9 @@ export default function App() {
       { title: "TOTAL P&L", value: compactINR(stats.totalPL), sub: `${returnText} ${returnSub}`,
         accent: tone(stats.totalPL), tone: tone(stats.totalPL) },
       { title: "CURRENT VALUE", value: compactINR(stats.currentVal), sub: "live NSE prices", accent: "var(--accent)" },
-      { title: "REALIZED", value: compactINR(stats.totalRealizedPL), sub: `${realizedLots} matched lot${realizedLots === 1 ? "" : "s"}`,
+      { title: "REALIZED", value: compactINR(stats.totalRealizedPL), sub: `${realizedLots} matched lot${realizedLots === 1 ? "" : "s"} · after charges`,
         accent: tone(stats.totalRealizedPL), tone: tone(stats.totalRealizedPL) },
-      { title: "UNREALIZED", value: compactINR(stats.totalUnrealizedPL), sub: `${holdings.length} open position${holdings.length === 1 ? "" : "s"}`,
+      { title: "UNREALIZED", value: compactINR(stats.totalUnrealizedPL), sub: `${holdings.length} open position${holdings.length === 1 ? "" : "s"} · if sold at CMP, after charges`,
         accent: tone(stats.totalUnrealizedPL), tone: tone(stats.totalUnrealizedPL) },
       { title: "YOUR RETURN", value: pct(returnPct), sub: bmk ? `XIRR ${bmk.portfolio_xirr_pct}%` : "on capital deployed",
         accent: tone(returnPct), tone: tone(returnPct) },
@@ -4744,7 +4829,7 @@ export default function App() {
                           <div>
                             <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>Open lots</div>
                             {h.holdingLots.map((l, j) => {
-                              const unrl = l.remainQty * ((h.cmp || l.price) - l.price);
+                              const unrl = l.pl;
                               return (
                                 <div key={j} className="num" style={{ display: "flex", gap: 10, alignItems: "center", fontSize: 12.5, padding: "5px 0", borderTop: j ? "1px solid var(--row-rule)" : "none" }}>
                                   <span style={{ width: 82, color: "var(--ink-3)" }}>{fmtDate(l.date)}</span>

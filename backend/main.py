@@ -315,7 +315,7 @@ def list_trades(user: auth.CurrentUser = Depends(auth.current_user)):
                 """
                 SELECT t.id, t.client_id, c.name AS client_name,
                        t.stock_symbol, t.type, t.quantity, t.price,
-                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.created_at, t.updated_at
+                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.broker, t.charges, t.created_at, t.updated_at
                 FROM portfolio_tracker.trades t
                 JOIN portfolio_tracker.clients c ON t.client_id = c.id
                 """ + where + "ORDER BY t.date ASC, t.created_at ASC",
@@ -367,7 +367,7 @@ def create_trade(body: TradeCreate, user: auth.CurrentUser = Depends(auth.requir
                 """
                 SELECT t.id, t.client_id, c.name AS client_name,
                        t.stock_symbol, t.type, t.quantity, t.price,
-                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.created_at, t.updated_at
+                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.broker, t.charges, t.created_at, t.updated_at
                 FROM portfolio_tracker.trades t
                 JOIN portfolio_tracker.clients c ON t.client_id = c.id
                 WHERE t.id = %s
@@ -389,7 +389,12 @@ def update_trade(trade_id: str, body: TradeCreate,
                 """
                 UPDATE portfolio_tracker.trades
                 SET client_id=%s, stock_symbol=%s, type=%s, quantity=%s,
-                    price=%s, date=%s, notes=%s, kind=%s, stop_loss=%s, updated_at=NOW()
+                    price=%s, date=%s, notes=%s, kind=%s, stop_loss=%s, updated_at=NOW(),
+                    -- Statement charges belong to the trade as billed; once what was traded
+                    -- changes they are stale, so fall back to the app's estimate (NULL).
+                    charges = CASE WHEN (stock_symbol, type, quantity, price, date)
+                                        IS NOT DISTINCT FROM (%s, %s, %s, %s::numeric, %s::date)
+                                   THEN charges END
                 WHERE id=%s
                 RETURNING id
                 """,
@@ -403,6 +408,7 @@ def update_trade(trade_id: str, body: TradeCreate,
                     body.notes,
                     body.kind,
                     body.stop_loss if body.type == "BUY" else None,
+                    body.stock_symbol.upper(), body.type, body.quantity, body.price, body.date,
                     trade_id,
                 ),
             )
@@ -413,7 +419,7 @@ def update_trade(trade_id: str, body: TradeCreate,
                 """
                 SELECT t.id, t.client_id, c.name AS client_name,
                        t.stock_symbol, t.type, t.quantity, t.price,
-                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.created_at, t.updated_at
+                       t.date, t.notes, t.kind, t.capital, t.stop_loss, t.broker, t.charges, t.created_at, t.updated_at
                 FROM portfolio_tracker.trades t
                 JOIN portfolio_tracker.clients c ON t.client_id = c.id
                 WHERE t.id = %s
