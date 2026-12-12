@@ -576,13 +576,14 @@ function rowKindIndex(portfolio) {
 // Statutory delivery-equity rates (same at every broker): STT 0.1% each side (ETFs differ, see
 // sttRate), NSE exchange fee 0.00297%, SEBI ₹10/crore, stamp duty 0.015% on buys, GST 18% on
 // brokerage + exchange + SEBI + DP. Brokerage and the DP fee (₹ per scrip per sell day, before
-// GST) are per broker. Dhan's were checked against Sohil's ledger (DP ₹14.75 incl. GST); the
-// others are the brokers' published rates and have NOT been checked against a statement.
+// GST) are per broker. Dhan's were checked against Sohil's ledger (DP ₹14.75 incl. GST); Groww's
+// against Om's Apr–Dec 2026 P&L report (DP ₹20/sale, brokerage within ₹25 of ₹5,887, whole
+// estimate within 3%); the others are published rates NOT yet checked against a statement.
 const GST_RATE = 0.18;
 const BROKER_RATES = {
   Dhan:        { brokerage: () => 0, dp: 12.5 },
   Zerodha:     { brokerage: () => 0, dp: 13 },
-  Groww:       { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 13.5 },
+  Groww:       { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 20 },
   "Angel One": { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 20 },
   Upstox:      { brokerage: v => Math.min(20, v * 0.025), dp: 18.5 },
   "Kotak Neo": { brokerage: () => 0, dp: 20 },
