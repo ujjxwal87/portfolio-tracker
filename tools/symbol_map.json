@@ -734,5 +734,11 @@
   "symbol": "COFORGE",
   "yahoo_name": "COFORGE LIMITED",
   "price": null
+ },
+ "MOTILAL OSWAL FIN LTD": {
+  "isin": "INE338I01027",
+  "symbol": "MOTILALOFS",
+  "yahoo_name": "MOTILAL OSWAL FIN LTD",
+  "price": null
  }
 }

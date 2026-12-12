@@ -119,6 +119,7 @@ export const SYMBOL_LOGOS = {
   "MONEYVIEW": "/logos/MONEYVIEW.png",
   "MOREPENLAB": "/logos/MOREPENLAB.png",
   "MOSCHIP": "/logos/MOSCHIP.png",
+  "MOTILALOFS": "/logos/MOTILALOFS.webp",
   "MRPL": "/logos/MRPL.webp",
   "NATIONALUM": "/logos/NATIONALUM.webp",
   "NAVINFLUOR": "/logos/NAVINFLUOR.webp",
