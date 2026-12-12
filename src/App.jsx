@@ -578,11 +578,12 @@ function rowKindIndex(portfolio) {
 // brokerage + exchange + SEBI + DP. Brokerage and the DP fee (₹ per scrip per sell day, before
 // GST) are per broker. Dhan's were checked against Sohil's ledger (DP ₹14.75 incl. GST); Groww's
 // against Om's Apr–Dec 2026 P&L report (DP ₹20/sale, brokerage within ₹25 of ₹5,887, whole
-// estimate within 3%); the others are published rates NOT yet checked against a statement.
+// estimate within 3%); Zerodha's against Tanishka's Apr–Dec 2026 P&L (DP ₹15.045 incl. GST per
+// sale, ₹0 delivery brokerage); the others are published rates NOT yet checked against a statement.
 const GST_RATE = 0.18;
 const BROKER_RATES = {
   Dhan:        { brokerage: () => 0, dp: 12.5 },
-  Zerodha:     { brokerage: () => 0, dp: 13 },
+  Zerodha:     { brokerage: () => 0, dp: 12.75 },
   Groww:       { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 20 },
   "Angel One": { brokerage: v => Math.max(5, Math.min(20, v * 0.001)), dp: 20 },
   Upstox:      { brokerage: v => Math.min(20, v * 0.025), dp: 18.5 },
