@@ -106,6 +106,10 @@ def compute(fills, ledger):
         if delivered and len(delivered) < len(sold) and abs(amt / len(delivered) - 14.75) < 0.05:
             sold = delivered
         per = amt / len(sold)
+        # More scrips billed than we can see (a sell whose securityId no longer resolves): each
+        # visible scrip gets one scrip's fee, not a share of the others'.
+        if round(amt / 14.75) > len(sold):
+            per = 14.75
         if abs(per - 14.75) > 0.05:
             problems.append(f"DP {d} ₹{amt} over {len(sold)} scrips sold {sd} (₹{per:.2f} each, expected 14.75)")
         for k in sold:

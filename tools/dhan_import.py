@@ -59,7 +59,8 @@ CORP_ACTIONS = {
     },
     "Shishir Chaurasiya": {
         # Same DHOOTTRANS IPO as Sohil's — one allotment price for the whole issue.
-        "inject": [("DHOOTTRANS", "2026-08-14", "BUY", 17, 871.0)],
+        "inject": [("DHOOTTRANS", "2026-08-14", "BUY", 17, 871.0),
+                   ("SKYWAYS",    "2026-09-01", "BUY", 100, 138.0)],   # IPO allotment, as already in DB
     },
 }
 
