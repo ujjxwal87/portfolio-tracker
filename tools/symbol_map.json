@@ -729,6 +729,12 @@
   "yahoo_name": "IOL CHEM AND PHARMA LTD",
   "price": null
  },
+ "LALBABA ENGINEERING LTD": {
+  "isin": "INE1EEP01028",
+  "symbol": "LALBABA",
+  "yahoo_name": "LALBABA ENGINEERING LTD",
+  "price": null
+ },
  "COFORGE LIMITED": {
   "isin": "INE591G01025",
   "symbol": "COFORGE",
